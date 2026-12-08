@@ -1,0 +1,24 @@
+# 编译中间产物 / 临时文件（不入库）
+*.log
+*.tmp
+*.cpio
+*.cpio.gz
+zImage
+zImage-dtb
+*.dtb.tmp
+*.wav
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# 最终镜像 / 模块作为 GitHub Releases 资产分发，不进 Git 仓库。
+# 参照 A688T-Linux：仓库保持纯文本，镜像本体在 Releases 下载后放到 releases/ 即可
+# 被 scripts/ 与文档中的路径直接使用。校验和见 releases/CHECKSUMS.md。
+*.img
+*.dtb
+*.ko
+
+# 编辑器 / 系统
+.vscode/
+.idea/

@@ -1,0 +1,312 @@
+#!/bin/sh
+# virgo-powermgr.sh -- charge guard + status lamp for the 24x7 virgo box.
+#
+# ---------------------------------------------------------------------------
+# Two independent concerns, deliberately kept apart
+# ---------------------------------------------------------------------------
+# 1. CHARGE CONTROL uses the standard power_supply ABI, not a home-made one.
+#
+#    qcom_smbb exposes /sys/class/power_supply/smbb-bif/charge_behaviour with
+#    "auto" and "inhibit-charge".  That property has been part of the
+#    power_supply class since 5.17
+#    (Documentation/ABI/testing/sysfs-class-power) and is what thinkpad_acpi,
+#    OneXPlayer and other gate-only chargers use.
+#
+#    This board has no fuel gauge driver on mainline, so - exactly the model
+#    the power-supply maintainers describe for gate-only hardware - the driver
+#    publishes the gate and userspace owns the threshold policy.  The policy
+#    here is the one ThinkPad / Chromebook "Custom" charging uses:
+#
+#        charge until the charger reports end of charge (status = Full);
+#        then inhibit, and resume once the pack is back below START_LEVEL %.
+#
+#    End of charge is taken from the hardware (SMBB STATUS_CHG_DONE -> the
+#    driver reports POWER_SUPPLY_STATUS_FULL).  Terminal voltage is NOT used
+#    to detect it: the pack IR swamps it (measured 4071 mV at rest -> 4325 mV
+#    ten seconds after the gate opens), so a voltage threshold fires
+#    immediately and the pack never absorbs anything.
+#
+# 2. THE LAMP follows the AOSP BatteryService convention
+#    (frameworks/base/services/core/java/com/android/server/BatteryService,
+#     updateLightsLocked, thresholds from config.xml
+#     config_batteryLowThreshold / config_batteryHighThreshold):
+#
+#        level <= 15 %        -> red
+#        15 % < level < 90 %  -> yellow
+#        level >= 90 %        -> green
+#
+#    Breathing while charging, steady otherwise.
+#
+# ---------------------------------------------------------------------------
+# Charge voltage -- deliberately NOT set here
+# ---------------------------------------------------------------------------
+# This guard does not touch smbb-bif/voltage_max.  An earlier revision pinned
+# CV to 4300 mV; that policy has been withdrawn and the charge profile is now
+# owned by a single place outside this script.  Consequence worth knowing: the
+# DTS does not carry qcom,fast-charge-high-threshold-voltage, so on a fresh
+# boot the hardware falls back to the SMBB reset value of 4200 mV unless
+# something else programs it.
+#
+# ---------------------------------------------------------------------------
+# Level estimation
+# ---------------------------------------------------------------------------
+# No gauge, so the level is read off the open-circuit voltage with a generic
+# 4.35 V Li-ion curve.  It is a display value; it never drives the charge
+# decision (the charger's EoC does).  While not charging, the measured
+# terminal is raised by LOAD_OFF, the loaded-terminal-to-OCV gap measured on
+# this pack.
+#
+# ---------------------------------------------------------------------------
+# Board plumbing worth remembering
+# ---------------------------------------------------------------------------
+# VBAT   : VBAT_SNS is VADC channel 6 and is exposed RAW ONLY (the driver marks
+#          it VADC_CHAN_NO_SCALE), so the transfer function is derived at run
+#          time from the two reference channels of the same ADC:
+#              ch9 REF_625MV, ch10 REF_1250MV -> slope (uV/code) and zero
+#          then VBAT = (raw6 - zero) * slope * 3, the 3 undoing the PMIC 1:3
+#          divider.  Cross-checked against VDD_VADC, error < 0.1 %.
+# input  : smbb-usbin/charge_control_limit defaults to 100 mA (unconfigured
+#          SDP), which is less than this board draws, so the pack never
+#          charges until it is raised.
+# LED    : /sys/class/leds/rgb:status/multi_intensity (LPG 7/6/5 behind the
+#          TRI_LED block on SPMI USID 1).  MUST be written with printf and no
+#          trailing newline: led-class-multicolor returns -EINVAL when the
+#          buffer is one byte longer than the value.
+set -u
+# started from the initramfs stage2 chain, where PATH is /bin:/sbin only
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+START_LEVEL=${START_LEVEL:-85}	# resume charging below this level, %
+LED_LO=${LED_LO:-15}		# AOSP config_batteryLowThreshold
+LED_HI=${LED_HI:-90}		# AOSP config_batteryHighThreshold
+LOAD_OFF=${LOAD_OFF:-176}	# loaded terminal -> OCV gap, measured
+TMAX=${TMAX:-45}
+TICK=${TICK:-10}
+USB_LIMIT=${USB_LIMIT:-1500000}
+
+BIF=/sys/class/power_supply/smbb-bif
+USBIN=/sys/class/power_supply/smbb-usbin
+LED=/sys/class/leds/rgb:status
+VADC=/sys/bus/iio/devices/iio:device0
+RUN=/run/virgo-powermgr
+LOG=/var/log/virgo-powermgr.log
+
+mkdir -p "$RUN" 2>/dev/null
+
+# single instance: two guards fighting over the lamp and the gate is worse than
+# no guard at all.  A pid file loses every race against the watchdog respawn,
+# so hold an flock: the kernel drops it however the holder dies.
+PIDF=$RUN/pid
+if exec 9>"$RUN/lock"; then
+	if ! flock -n 9; then
+		echo "another guard holds the lock, exiting" >&2
+		exit 0
+	fi
+fi
+echo $$ >"$PIDF"
+
+log() {
+	echo "$(date -u '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG" 2>/dev/null
+	if [ -f "$LOG" ] && [ "$(wc -c <"$LOG" 2>/dev/null || echo 0)" -gt 65536 ]; then
+		tail -c 32768 "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+	fi
+}
+
+# ---------------------------------------------------------------- lamp
+led_set() {	# led_set R G B
+	[ -d "$LED" ] || return 0
+	printf '%s %s %s' "$1" "$2" "$3" >"$LED/multi_intensity" 2>/dev/null || return 0
+	printf '255' >"$LED/brightness" 2>/dev/null
+}
+
+led_off() {
+	[ -d "$LED" ] || return 0
+	printf '0' >"$LED/brightness" 2>/dev/null
+}
+
+BREATHE_PID=""
+BREATHE_RGB=""
+breathe_stop() {
+	[ -n "$BREATHE_PID" ] && kill "$BREATHE_PID" 2>/dev/null
+	BREATHE_PID=""
+}
+
+breathe_start() {	# breathe_start R G B
+	[ -d "$LED" ] || return 0
+	if [ "$BREATHE_RGB" = "$1 $2 $3" ] && [ -n "$BREATHE_PID" ] && \
+	   kill -0 "$BREATHE_PID" 2>/dev/null; then
+		return 0
+	fi
+	breathe_stop
+	BREATHE_RGB="$1 $2 $3"
+	(
+		ppid=$$
+		while kill -0 "$ppid" 2>/dev/null; do
+			for i in 8 32 64 96 128 160 192 224 255 224 192 160 128 96 64 32; do
+				printf '%s %s %s' "$(( $1 * i / 255 ))" "$(( $2 * i / 255 ))" \
+					"$(( $3 * i / 255 ))" >"$LED/multi_intensity" 2>/dev/null
+				sleep 0.16
+			done
+		done
+	# 9>&- : the breathing child must NOT inherit the flock fd, otherwise it
+	# keeps the lock alive after this process is killed and the next guard
+	# exits with "another guard holds the lock".
+	) >/dev/null 2>&1 9>&- &
+	BREATHE_PID=$!
+	printf '255' >"$LED/brightness" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- VBAT
+read_vbat_mv() {
+	r6=$(cat "$VADC/in_voltage6_raw" 2>/dev/null)
+	r9=$(cat "$VADC/in_voltage9_raw" 2>/dev/null)
+	u9=$(cat "$VADC/in_voltage9_input" 2>/dev/null)
+	r10=$(cat "$VADC/in_voltage10_raw" 2>/dev/null)
+	u10=$(cat "$VADC/in_voltage10_input" 2>/dev/null)
+	case "$r6$r9$u9$r10$u10" in *[!0-9]*|'') echo 0; return 1 ;; esac
+	awk -v r6="$r6" -v r9="$r9" -v u9="$u9" -v r10="$r10" -v u10="$u10" \
+		'BEGIN{
+			if (r10 == r9) { print 0; exit }
+			s = (u10 - u9) / (r10 - r9);
+			g = r9 - u9 / s;
+			printf "%d\n", (r6 - g) * s * 3 / 1000;
+		}'
+}
+
+# Generic 4.35 V Li-ion OCV curve.  Display only.
+ocv_to_level() {
+	awk -v v="$1" 'BEGIN{
+		split("3300 3400 3500 3600 3650 3700 3750 3800 3850 3900 3950 4000 4050 4100 4150 4200 4250 4300 4350", mv, " ");
+		split("0 2 5 10 15 21 27 34 41 48 55 62 69 76 82 87 92 96 100", pc, " ");
+		n = 19;
+		if (v <= mv[1]) { print 0; exit }
+		if (v >= mv[n]) { print 100; exit }
+		for (i = 1; i < n; i++) {
+			if (v >= mv[i] && v <= mv[i+1]) {
+				printf "%d\n", pc[i] + (v - mv[i]) * (pc[i+1] - pc[i]) / (mv[i+1] - mv[i]);
+				exit;
+			}
+		}
+		print 0;
+	}'
+}
+
+# ---------------------------------------------------------------- charger I/O
+usb_online() { cat "$USBIN/online" 2>/dev/null || echo 0; }
+bif_status() { cat "$BIF/status" 2>/dev/null || echo "?"; }
+health() { cat "$BIF/health" 2>/dev/null || echo Unknown; }
+
+# standard power_supply gate
+gate_auto() { printf 'auto' >"$BIF/charge_behaviour" 2>/dev/null; }
+gate_inhibit() { printf 'inhibit-charge' >"$BIF/charge_behaviour" 2>/dev/null; }
+gate_get() { cat "$BIF/charge_behaviour" 2>/dev/null || echo "?"; }
+
+usb_limit_up() {
+	cur=$(cat "$USBIN/charge_control_limit" 2>/dev/null || echo 0)
+	if [ "${cur:-0}" -lt "$USB_LIMIT" ] 2>/dev/null; then
+		printf '%s' "$USB_LIMIT" >"$USBIN/charge_control_limit" 2>/dev/null
+	fi
+}
+
+bat_hot() {
+	case "$(health)" in
+	Overheat) return 0 ;;
+	esac
+	t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
+	[ "${t:-0}" -gt $((TMAX * 1000)) ]
+}
+
+lamp_for_level() {	# lamp_for_level LEVEL CHARGING
+	lvl=$1
+	chg=$2
+	if [ "$lvl" -le "$LED_LO" ]; then
+		r=255; g=0; b=0		# red
+	elif [ "$lvl" -ge "$LED_HI" ]; then
+		r=0; g=255; b=0		# green
+	else
+		r=255; g=170; b=0	# yellow
+	fi
+	if [ "$chg" = "1" ]; then
+		breathe_start "$r" "$g" "$b"
+	else
+		breathe_stop
+		led_set "$r" "$g" "$b"
+	fi
+}
+
+# ---------------------------------------------------------------- state machine
+# MODE: charge | hold | idle
+MODE=$(cat "$RUN/mode" 2>/dev/null || echo idle)
+
+usb_limit_up
+log "start: START=${START_LEVEL}% LED=${LED_LO}/${LED_HI} TICK=${TICK}s gate=$(gate_get) mode=$MODE vmax=$(cat "$BIF/voltage_max" 2>/dev/null)"
+
+on_exit() {
+	breathe_stop
+	led_off
+	gate_auto
+	rm -f "$RUN/mode" "$PIDF"
+	log "exit: lamp off, charge_behaviour=auto"
+	# the trap must actually terminate: ash resumes the interrupted loop
+	# otherwise and the guard survives SIGTERM (instances then pile up).
+	exit 0
+}
+trap on_exit INT TERM HUP QUIT
+
+while :; do
+	online=$(usb_online)
+	mv=$(read_vbat_mv)
+	status=$(bif_status)
+	charging=0
+	[ "$status" = "Charging" ] && charging=1
+
+	# OCV estimate for the display level.  Whether the pack is carrying the
+	# system load decides whether the measured terminal sits below the OCV:
+	#   Discharging (gate inhibited / no VBUS) -> the pack feeds the board, so
+	#       the terminal is LOAD_OFF below the OCV;
+	#   Charging / Full -> the charger is driving the terminal, current near
+	#       zero at EoC, so the reading already is the cell voltage.
+	case "$status" in
+	Discharging) ocv=$((mv + LOAD_OFF)) ;;
+	*)           ocv=$mv ;;
+	esac
+	[ "$mv" -gt 0 ] || ocv=0
+	level=$(ocv_to_level "$ocv")
+
+	if [ "$online" = "1" ]; then
+		usb_limit_up
+		if bat_hot; then
+			[ "$MODE" != "hold" ] && gate_inhibit
+			MODE=hold
+			breathe_start 255 140 0		# amber = thermal hold
+			log "thermal hold: health=$(health) t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)"
+		elif [ "$MODE" = "hold" ]; then
+			gate_inhibit
+			if [ "$level" -le "$START_LEVEL" ]; then
+				gate_auto
+				MODE=charge
+				log "resume charge: level=${level}% (${mv}mV) <= ${START_LEVEL}%"
+			fi
+		else
+			# the hardware end-of-charge flag is the only stop signal
+			if [ "$status" = "Full" ]; then
+				gate_inhibit
+				MODE=hold
+				log "end of charge: status=Full at ${mv}mV level=${level}%, inhibit"
+			else
+				gate_auto
+				MODE=charge
+			fi
+		fi
+	else
+		MODE=idle
+		gate_auto
+	fi
+
+	lamp_for_level "$level" "$charging"
+
+	echo "$MODE" >"$RUN/mode"
+	echo "$(date -u '+%H:%M:%S') mv=${mv} ocv=${ocv} level=${level} mode=${MODE} usb=${online} status=${status} gate=$(gate_get)" >"$RUN/last"
+	sleep "$TICK"
+done

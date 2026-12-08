@@ -1,0 +1,4 @@
+load-module module-native-protocol-unix auth-anonymous=1
+load-module module-bluetooth-policy
+load-module module-bluetooth-discover avrcp_absolute_volume=false
+load-module module-bluez5-discover avrcp_absolute_volume=false

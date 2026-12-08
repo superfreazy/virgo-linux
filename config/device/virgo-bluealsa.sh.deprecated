@@ -1,0 +1,38 @@
+#!/bin/sh
+# virgo-bluealsa.sh -- standalone A2DP source autostart (2026-11-22).
+# Deliberately NOT in virgo-boot.sh (that chain has a btmgmt hang and is a
+# freeze zone).  Launched detached from ml-wlan.sh line 16 instead.
+# This runs in its OWN background process: even if the wait below stalls,
+# it cannot block WiFi/docker/charge bring-up.
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+LOG=/var/log/virgo-bluealsa.log
+
+echo "=== virgo-bluealsa start $(date -u '+%F %T') ===" >>"$LOG"
+export DBUS_SESSION_BUS_ADDRESS=
+
+# Wait up to 60s for org.bluez to appear on the system bus (bounded; dbus-send
+# has its own timeout).  bluetoothd is started by virgo-boot.sh in parallel.
+w=0
+while [ "$w" -lt 60 ]; do
+	if dbus-send --system --dest=org.freedesktop.DBus --type=method_call --print-reply \
+		/org/freedesktop/DBus org.freedesktop.DBus.ListNames 2>/dev/null | grep -q 'org.bluez'; then
+		break
+	fi
+	w=$((w + 1))
+	sleep 1
+done
+echo "org.bluez wait=${w}s" >>"$LOG"
+
+# Start bluealsa only if not already running.  Profile name is a2dp-source;
+# do NOT use -S (it hides errors in syslog).
+# Match the exact binary path, NOT bare "bluealsa": this script's own name
+# (virgo-bluealsa.sh) contains "bluealsa" and a bare grep would match itself.
+if ps w | grep -q '[/]usr/bin/bluealsa'; then
+	echo "bluealsa already running; skip" >>"$LOG"
+else
+	setsid /usr/bin/bluealsa -p a2dp-source >>"$LOG" 2>&1 < /dev/null &
+	sleep 2
+	echo "bluealsa pid=$(ps w | grep '[/]usr/bin/bluealsa' | awk '{print $1}')" >>"$LOG"
+fi
+echo "bluealsa autostart done $(date -u '+%F %T')" >>"$LOG"
